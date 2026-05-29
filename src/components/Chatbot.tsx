@@ -49,6 +49,7 @@ const Chatbot: React.FC = () => {
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // localStorage에서 평가 데이터 로드
@@ -75,21 +76,72 @@ const Chatbot: React.FC = () => {
     }
   };
 
+  // 사용 가능한 오디오 디바이스 확인
+  const checkAudioDevices = async () => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const audioDevices = devices.filter(
+        (device) => device.kind === 'audioinput'
+      );
+      console.log('사용 가능한 오디오 장치:', audioDevices);
+      return audioDevices;
+    } catch (error) {
+      console.error('장치 조회 오류:', error);
+      return [];
+    }
+  };
+
   const startRecording = useCallback(async () => {
     try {
       let stream: MediaStream;
 
+      console.log(`[녹화 시작] ${recordingType === 'audio' ? '음성' : '영상'} 녹화 권한 요청 중...`);
+
+      // 사용 가능한 오디오 장치 확인
+      const audioDevices = await checkAudioDevices();
+      if (audioDevices.length === 0) {
+        console.warn('오디오 장치를 찾을 수 없습니다');
+      }
+
+      // 제약 조건: 선택적으로 설정
       if (recordingType === 'audio') {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
       } else {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: 1280, height: 720 },
-          audio: true,
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            facingMode: 'user',
+          },
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
         });
       }
 
+      console.log('[권한 승인] 성공', stream);
+
       mediaStreamRef.current = stream;
-      const mediaRecorder = new MediaRecorder(stream);
+
+      // 영상 녹화 시 video 요소에 스트림 연결
+      if (recordingType === 'video' && videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch((err) => {
+          console.warn('비디오 재생 오류:', err);
+        });
+      }
+
+      const mediaRecorder = new MediaRecorder(stream, {
+        mimeType: 'video/webm',
+      });
       const chunks: BlobPart[] = [];
 
       mediaRecorder.ondataavailable = (e) => {
@@ -101,6 +153,12 @@ const Chatbot: React.FC = () => {
           type: recordingType === 'audio' ? 'audio/webm' : 'video/webm',
         });
         setRecordedBlob(blob);
+
+        // 스트림 정지
+        stream.getTracks().forEach((track) => track.stop());
+        if (videoRef.current) {
+          videoRef.current.srcObject = null;
+        }
       };
 
       mediaRecorderRef.current = mediaRecorder;
@@ -112,8 +170,34 @@ const Chatbot: React.FC = () => {
         setRecordingTime((prev) => prev + 1);
       }, 1000);
     } catch (error) {
-      console.error('Recording error:', error);
-      alert('녹화 권한이 필요합니다.');
+      console.error('[녹화 오류]', error);
+
+      let errorMessage = '녹화를 시작할 수 없습니다.';
+      let errorDetails = '';
+
+      if (error instanceof DOMException) {
+        if (error.name === 'NotAllowedError') {
+          errorMessage = '브라우저 권한이 거부되었습니다';
+          errorDetails = `\n\n해결 방법:\n1. 주소창 왼쪽 🔒 아이콘 클릭\n2. "마이크" 또는 "카메라"를 "허용"으로 변경\n3. 페이지 새로고침 (Ctrl+R)\n4. 다시 시도`;
+        } else if (error.name === 'NotFoundError') {
+          errorMessage = `${recordingType === 'audio' ? '마이크' : '카메라'}를 찾을 수 없습니다`;
+          errorDetails = `\n\n해결 방법:\n1. 마이크/카메라가 USB로 연결되어 있는지 확인\n2. 다른 프로그램(Zoom, 카톡, Discord 등)에서 사용 중인지 확인 → 모두 종료\n3. Windows 설정 → 개인정보 보호 및 보안 → 마이크 → 허용된 앱 확인\n4. 브라우저 재시작 후 다시 시도\n5. 장치 드라이버 업데이트 확인`;
+        } else if (error.name === 'NotReadableError') {
+          errorMessage = `${recordingType === 'audio' ? '마이크' : '카메라'}를 읽을 수 없습니다`;
+          errorDetails = '\n\n해결 방법:\n• 다른 프로그램에서 마이크/카메라를 사용 중입니다\n• 모든 탭을 닫고 브라우저를 재시작하세요\n• 컴퓨터를 재부팅해보세요';
+        } else if (error.name === 'SecurityError') {
+          errorMessage = '보안 오류가 발생했습니다';
+          errorDetails = '\n\n이 사이트는 HTTPS 또는 localhost에서만 접근할 수 있습니다.';
+        } else if (error.name === 'OverconstrainedError') {
+          errorMessage = '장치 사양이 요구사항을 만족하지 못합니다';
+          errorDetails = '\n\n더 낮은 해상도로 시도하거나 다른 장치를 사용하세요.';
+        } else if (error.name === 'TypeError') {
+          errorMessage = '사용할 수 없는 요청입니다';
+          errorDetails = '\n\n해결 방법:\n1. 브라우저를 최신 버전으로 업데이트\n2. 다른 브라우저(Chrome, Edge, Firefox) 시도';
+        }
+      }
+
+      alert(errorMessage + errorDetails);
     }
   }, [recordingType]);
 
@@ -126,7 +210,17 @@ const Chatbot: React.FC = () => {
         clearInterval(timerIntervalRef.current);
       }
 
-      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      // 스트림 정지 및 비디오 요소 정리
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((track) => {
+          track.stop();
+        });
+        mediaStreamRef.current = null;
+      }
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
     }
   }, [isRecording]);
 
@@ -358,13 +452,28 @@ const Chatbot: React.FC = () => {
         <h2>{recordingType === 'audio' ? '음성 녹화 중' : '영상 녹화 중'}</h2>
       </div>
 
+      <div className="permission-guide">
+        <p className="guide-text">
+          ℹ️ 권한 요청이 나타나면 <strong>"허용"</strong>을 선택해주세요.
+          {recordingType === 'audio' && ' 마이크 권한이 필요합니다.'}
+          {recordingType === 'video' && ' 카메라와 마이크 권한이 필요합니다.'}
+        </p>
+      </div>
+
       <div className="recording-preview">
         {recordingType === 'video' && (
           <video
+            ref={videoRef}
             className="preview-video"
+            autoPlay
+            muted
+            playsInline
             style={{
               backgroundColor: '#000',
               display: isRecording ? 'block' : 'none',
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
             }}
           />
         )}
